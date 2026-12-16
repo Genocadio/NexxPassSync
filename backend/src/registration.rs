@@ -176,13 +176,16 @@ async fn insert_registration(
     let insert_account = sqlx::query(
         "INSERT INTO accounts \
          (account_id, identity_ed25519_pub, identity_x25519_pub, derivation_version, \
-          active_key_version, next_key_version, keyring_version, status) \
-         VALUES ($1, $2, $3, $4, 1, 2, 1, 'active')",
+          active_key_version, next_key_version, keyring_version, status, creator_device_id, \
+          checkpoint_digest) \
+         VALUES ($1, $2, $3, $4, 1, 2, 1, 'active', $5, $6)",
     )
     .bind(&account.account_id)
     .bind(&account.identity_ed25519_pub)
     .bind(&account.identity_x25519_pub)
     .bind(account.derivation_version)
+    .bind(account.device_id)
+    .bind(crate::digest::zero_digest().to_vec())
     .execute(&mut **tx)
     .await;
     if let Err(error) = insert_account {

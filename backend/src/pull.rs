@@ -1,6 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::{extract::State, Extension, Json};
+use axum::{
+    extract::{Path, State},
+    Extension, Json,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -38,6 +41,10 @@ pub struct PullPage {
     pub page_receipt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_mac: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,6 +68,68 @@ pub struct AckRequest {
     pub sync_session_id: String,
     pub terminal_seq: u64,
     pub page_receipt: String,
+    /// Opaque client-generated MAC over `(seq, digest)` stored for later pulls.
+    #[serde(default)]
+    pub checkpoint_mac: Option<String>,
+}
+
+/// Authoritative single-item state used to build a conflict copy when a push
+/// loses a `base_version` race.
+#[derive(Debug, Serialize)]
+pub struct SyncItemResponse {
+    pub item_id: String,
+    pub version: u64,
+    pub seq: u64,
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    pub updated_at: String,
+}
+
+pub async fn handle_get_sync_item(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Path(item_id): Path<String>,
+) -> Result<Json<SyncItemResponse>, AppError> {
+    if principal.kind != PrincipalKind::Device || principal.device_id.is_none() {
+        return Err(AppError::InvalidSignature);
+    }
+    let item_uuid = crate::sync::parse_canonical_uuid(&item_id)?;
+    let row = sqlx::query(
+        "SELECT item_id, version, seq, deleted, key_version, blob, \
+                to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at \
+         FROM items WHERE account_id = $1 AND item_id = $2",
+    )
+    .bind(&principal.account_id)
+    .bind(item_uuid)
+    .fetch_optional(&state.database)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    let deleted: bool = row.try_get("deleted")?;
+    let version: i64 = row.try_get("version")?;
+    let seq: i64 = row.try_get("seq")?;
+    let key_version: i64 = row.try_get("key_version")?;
+    let blob: Option<Vec<u8>> = row.try_get("blob")?;
+    let updated_at: String = row.try_get("updated_at")?;
+    Ok(Json(SyncItemResponse {
+        item_id: item_uuid.to_string(),
+        version: version as u64,
+        seq: seq as u64,
+        deleted,
+        key_version: if deleted {
+            None
+        } else {
+            Some(key_version.max(0) as u64)
+        },
+        blob: if deleted {
+            None
+        } else {
+            blob.map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+        },
+        updated_at,
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -306,7 +375,7 @@ pub async fn handle_sync_pull(
         .await?;
 
         let session_row = sqlx::query(
-            "SELECT deployment_epoch, high_watermark, page_size, page_position, is_full_snapshot, is_completed, is_abandoned, expires_at \
+            "SELECT deployment_epoch, high_watermark, page_size, page_position, is_full_snapshot, is_completed, is_abandoned, expires_at, checkpoint_digest \
              FROM sync_sessions \
              WHERE session_id = $1 AND account_id = $2 AND device_id = $3 \
              FOR UPDATE",
@@ -327,6 +396,32 @@ pub async fn handle_sync_pull(
         let session_page_size: i32 = session_row.try_get("page_size")?;
         let current_page: i32 = session_row.try_get("page_position")?;
         let is_full_snapshot: bool = session_row.try_get("is_full_snapshot")?;
+        let session_digest: Option<Vec<u8>> = session_row.try_get("checkpoint_digest")?;
+        let session_digest_hex = session_digest
+            .as_ref()
+            .and_then(|bytes| <[u8; crate::digest::DIGEST_LEN]>::try_from(bytes.as_slice()).ok())
+            .map(|digest| crate::digest::digest_hex(&digest));
+        let mac_row = sqlx::query(
+            "SELECT checkpoint_mac, checkpoint_mac_seq, checkpoint_mac_digest \
+             FROM accounts WHERE account_id = $1",
+        )
+        .bind(&account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let checkpoint_mac = mac_row.and_then(|row| {
+            let mac: Option<String> = row.try_get("checkpoint_mac").ok().flatten();
+            let seq: Option<i64> = row.try_get("checkpoint_mac_seq").ok().flatten();
+            let digest: Option<String> = row.try_get("checkpoint_mac_digest").ok().flatten();
+            match (mac, seq, digest) {
+                (Some(mac), Some(seq), Some(digest))
+                    if seq == session_hw
+                        && session_digest_hex.as_deref() == Some(digest.as_str()) =>
+                {
+                    Some(mac)
+                }
+                _ => None,
+            }
+        });
 
         if is_completed
             || is_abandoned
@@ -413,6 +508,8 @@ pub async fn handle_sync_pull(
             done,
             page_receipt: receipt_str,
             continuation_token,
+            checkpoint_digest: session_digest_hex,
+            checkpoint_mac,
         }));
     }
 
@@ -451,7 +548,9 @@ pub async fn handle_sync_pull(
 
     // Plain committed read of accounts (lock-free capture of high watermark H).
     let account_row = sqlx::query(
-        "SELECT seq_counter, tombstone_floor_seq, change_floor_seq, status FROM accounts WHERE account_id = $1",
+        "SELECT seq_counter, tombstone_floor_seq, change_floor_seq, status, \
+                checkpoint_digest, checkpoint_mac, checkpoint_mac_seq, checkpoint_mac_digest \
+         FROM accounts WHERE account_id = $1",
     )
     .bind(&account_id)
     .fetch_optional(&mut *tx)
@@ -472,6 +571,23 @@ pub async fn handle_sync_pull(
     let high_watermark: i64 = account_row.try_get("seq_counter")?;
     let tombstone_floor: i64 = account_row.try_get("tombstone_floor_seq")?;
     let change_floor: i64 = account_row.try_get("change_floor_seq")?;
+    let stored_digest: Option<Vec<u8>> = account_row.try_get("checkpoint_digest")?;
+    let session_digest: [u8; crate::digest::DIGEST_LEN] = match stored_digest {
+        Some(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| AppError::Unavailable)?,
+        None => crate::digest::zero_digest(),
+    };
+    let session_digest_hex = crate::digest::digest_hex(&session_digest);
+    let stored_mac: Option<String> = account_row.try_get("checkpoint_mac")?;
+    let stored_mac_seq: Option<i64> = account_row.try_get("checkpoint_mac_seq")?;
+    let stored_mac_digest: Option<String> = account_row.try_get("checkpoint_mac_digest")?;
+    let checkpoint_mac = match (stored_mac, stored_mac_seq, stored_mac_digest) {
+        (Some(mac), Some(seq), Some(digest))
+            if seq == high_watermark && digest == session_digest_hex => Some(mac),
+        _ => None,
+    };
 
     let is_full_snapshot = checkpoint == 0;
     if !is_full_snapshot {
@@ -524,8 +640,8 @@ pub async fn handle_sync_pull(
         "INSERT INTO sync_sessions ( \
              session_id, account_id, device_id, deployment_epoch, high_watermark, \
              current_cursor, page_size, page_position, acknowledged_page, is_full_snapshot, \
-             is_completed, is_abandoned, created_at, expires_at \
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, FALSE, now(), now() + interval '24 hours')",
+             is_completed, is_abandoned, created_at, expires_at, checkpoint_digest \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, FALSE, now(), now() + interval '24 hours', $10)",
     )
     .bind(session_id)
     .bind(&account_id)
@@ -536,6 +652,7 @@ pub async fn handle_sync_pull(
     .bind(page_size as i32)
     .bind(is_full_snapshot)
     .bind(done)
+    .bind(session_digest.to_vec())
     .execute(&mut *tx)
     .await?;
 
@@ -580,6 +697,8 @@ pub async fn handle_sync_pull(
         done,
         page_receipt: receipt_str,
         continuation_token,
+        checkpoint_digest: Some(session_digest_hex),
+        checkpoint_mac,
     }))
 }
 
@@ -627,8 +746,19 @@ pub async fn handle_sync_ack(
     }
     let mut last_seen_seq: i64 = device_row.try_get("last_seen_seq")?;
 
+    if let Some(mac) = &request.checkpoint_mac {
+        if mac.is_empty()
+            || mac.len() > 128
+            || !mac
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(AppError::InvalidInput);
+        }
+    }
+
     let session_row = sqlx::query(
-        "SELECT high_watermark, page_position, acknowledged_page, is_full_snapshot, is_completed, is_abandoned, expires_at \
+        "SELECT high_watermark, page_position, acknowledged_page, is_full_snapshot, is_completed, is_abandoned, expires_at, checkpoint_digest \
          FROM sync_sessions \
          WHERE session_id = $1 AND account_id = $2 AND device_id = $3 \
          FOR UPDATE",
@@ -679,6 +809,28 @@ pub async fn handle_sync_ack(
         .bind(device_id)
         .execute(&mut *tx)
         .await?;
+
+    if let Some(mac) = &request.checkpoint_mac {
+        let digest_hex = session_row
+            .try_get::<Option<Vec<u8>>, _>("checkpoint_digest")?
+            .and_then(|bytes| {
+                <[u8; crate::digest::DIGEST_LEN]>::try_from(bytes.as_slice())
+                    .ok()
+                    .map(|digest| crate::digest::digest_hex(&digest))
+            });
+        if let Some(digest_hex) = digest_hex {
+            sqlx::query(
+                "UPDATE accounts SET checkpoint_mac = $2, checkpoint_mac_seq = $3, checkpoint_mac_digest = $4 \
+                 WHERE account_id = $1",
+            )
+            .bind(&account_id)
+            .bind(mac)
+            .bind(request.terminal_seq as i64)
+            .bind(digest_hex)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
 
     if !is_full_snapshot {
         if (request.terminal_seq as i64) > last_seen_seq {

@@ -66,9 +66,31 @@ struct ErrorEnvelope {
     error: ErrorBody,
 }
 
+/// Maps the legacy wire code to a stable typed code.
+///
+/// The legacy `code` remains unchanged for old clients during rollout; new
+/// clients read `code_canonical` first and fall back to `code`.
+fn canonical_error_code(code: &str) -> String {
+    match code {
+        "invalid_input" | "bad_request" => "INVALID_INPUT",
+        "resync_required" | "invalid_checkpoint" | "checkpoint_mismatch" => "INVALID_CHECKPOINT",
+        "quota_exceeded" => "QUOTA_EXCEEDED",
+        "device_revoked" => "DEVICE_REVOKED",
+        "sync_disabled" => "SYNC_DISABLED",
+        "delete_proof_required" => "DELETE_PROOF_REQUIRED",
+        "operation_id_reused" => "OPERATION_ID_REUSED",
+        "rate_limited" => "RATE_LIMITED",
+        "conflict" => "CONFLICT",
+        "not_found" => "NOT_FOUND",
+        other => return other.to_uppercase(),
+    }
+    .to_string()
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     code: &'static str,
+    code_canonical: String,
     message: &'static str,
     request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,6 +279,7 @@ impl IntoResponse for AppError {
             Json(ErrorEnvelope {
                 error: ErrorBody {
                     code,
+                    code_canonical: canonical_error_code(code),
                     message,
                     request_id: request_id.clone(),
                     retry_after_s,
@@ -321,5 +344,29 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["error"]["code"], "delete_proof_required");
+        assert_eq!(payload["error"]["code_canonical"], "DELETE_PROOF_REQUIRED");
+    }
+
+    #[tokio::test]
+    async fn error_bodies_keep_legacy_code_and_add_canonical_code() {
+        let cases = [
+            (AppError::InvalidInput, "invalid_input", "INVALID_INPUT"),
+            (
+                AppError::ResyncRequired,
+                "resync_required",
+                "INVALID_CHECKPOINT",
+            ),
+            (AppError::QuotaExceeded, "quota_exceeded", "QUOTA_EXCEEDED"),
+            (AppError::DeviceRevoked, "device_revoked", "DEVICE_REVOKED"),
+            (AppError::SyncDisabled, "sync_disabled", "SYNC_DISABLED"),
+        ];
+
+        for (error, legacy, canonical) in cases {
+            let response = error.into_response();
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["error"]["code"], legacy);
+            assert_eq!(payload["error"]["code_canonical"], canonical);
+        }
     }
 }

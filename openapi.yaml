@@ -45,7 +45,12 @@ components:
           properties:
             code:
               type: string
+              description: Legacy wire code retained for older clients.
               example: unsupported_key_version
+            code_canonical:
+              type: string
+              description: Stable typed code preferred by newer clients.
+              example: UNSUPPORTED_PROTOCOL_VERSION
             message:
               type: string
               example: Key version is not supported for this account state.
@@ -171,6 +176,279 @@ components:
           type: integer
           description: Monotonic sequence revision number of the committed account change.
 
+    AccountCheckpoint:
+      type: object
+      required: [last_seen_seq, tombstone_floor_seq, change_floor_seq]
+      properties:
+        last_seen_seq:
+          type: integer
+          format: int64
+        tombstone_floor_seq:
+          type: integer
+          format: int64
+        change_floor_seq:
+          type: integer
+          format: int64
+
+    AccountDeviceInfo:
+      type: object
+      required: [device_id, last_seen_seq, is_account_creator]
+      properties:
+        device_id:
+          type: string
+          format: uuid
+        last_seen_seq:
+          type: integer
+          format: int64
+        first_sync_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_seen_at:
+          type: string
+          format: date-time
+          nullable: true
+        acked_key_version:
+          type: integer
+          format: int64
+          nullable: true
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+        is_account_creator:
+          type: boolean
+
+    SyncPolicyInfo:
+      type: object
+      required:
+        - server_time_unix
+        - offline_lease_seconds
+        - lease_expires_unix
+        - lease_token
+        - pause_after_offline_days
+        - wipe_on_revocation
+        - re_enable_requires_new_account
+      properties:
+        server_time_unix:
+          type: integer
+          format: int64
+        offline_lease_seconds:
+          type: integer
+          format: int64
+        lease_expires_unix:
+          type: integer
+          format: int64
+        lease_token:
+          type: string
+        pause_after_offline_days:
+          type: integer
+        wipe_on_revocation:
+          type: boolean
+        re_enable_requires_new_account:
+          type: boolean
+
+    KeyWrap:
+      type: object
+      required: [key_version, recipient, status, wrap]
+      properties:
+        key_version:
+          type: integer
+          format: int64
+        recipient:
+          type: string
+        status:
+          type: string
+        wrap:
+          type: string
+
+    AccountEvent:
+      type: object
+      required: [event_id, type, timestamp]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+        actor_device_id:
+          type: string
+          format: uuid
+          nullable: true
+        actor:
+          type: string
+          nullable: true
+        timestamp:
+          type: string
+          format: date-time
+
+    RotationInfo:
+      type: object
+      required:
+        - mode
+        - active_key_version
+        - keyring_version
+        - writes_frozen
+        - required_device_count
+        - acknowledged_device_count
+      properties:
+        mode:
+          type: string
+        target_key_version:
+          type: integer
+          format: int64
+          nullable: true
+        active_key_version:
+          type: integer
+          format: int64
+        keyring_version:
+          type: integer
+          format: int64
+        owner_device_id:
+          type: string
+          format: uuid
+          nullable: true
+        lease_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        deadline:
+          type: string
+          format: date-time
+          nullable: true
+        writes_frozen:
+          type: boolean
+        required_device_count:
+          type: integer
+          format: int64
+        acknowledged_device_count:
+          type: integer
+          format: int64
+
+    AccountMeResponse:
+      type: object
+      required:
+        - account_id
+        - status
+        - identity_ed25519_pub
+        - identity_x25519_pub
+        - derivation_version
+        - active_key_version
+        - keyring_version
+        - rotation
+        - device
+        - checkpoint
+        - high_watermark
+        - has_synced_items
+        - sync_policy
+        - wraps
+        - events
+      properties:
+        account_id:
+          type: string
+        status:
+          type: string
+        deletion_requested_at:
+          type: string
+          format: date-time
+          nullable: true
+        identity_ed25519_pub:
+          type: string
+        identity_x25519_pub:
+          type: string
+        derivation_version:
+          type: integer
+        active_key_version:
+          type: integer
+          format: int64
+        keyring_version:
+          type: integer
+          format: int64
+        rotation:
+          $ref: '#/components/schemas/RotationInfo'
+        device:
+          $ref: '#/components/schemas/AccountDeviceInfo'
+        checkpoint:
+          $ref: '#/components/schemas/AccountCheckpoint'
+        high_watermark:
+          type: integer
+          format: int64
+        has_synced_items:
+          type: boolean
+        protocol_version:
+          type: integer
+          description: Additive protocol version; absent means legacy v1.
+          default: 1
+        capabilities:
+          type: array
+          description: Optional features enabled by this server; absent means none. Includes `sync.checkpoint_digest.v1` when the server returns checkpoint digests and stores client checkpoint MACs.
+          items:
+            type: string
+        sync_policy:
+          $ref: '#/components/schemas/SyncPolicyInfo'
+        wraps:
+          type: array
+          items:
+            $ref: '#/components/schemas/KeyWrap'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountEvent'
+
+    DevicePublic:
+      type: object
+      required:
+        - device_id
+        - device_label
+        - device_ed25519_pub
+        - device_x25519_pub
+        - created_at
+        - last_seen_seq
+      properties:
+        device_id:
+          type: string
+          format: uuid
+        device_label:
+          type: string
+        device_ed25519_pub:
+          type: string
+        device_x25519_pub:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+          nullable: true
+        first_sync_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_seen_seq:
+          type: integer
+          format: int64
+        acked_key_version:
+          type: integer
+          format: int64
+          nullable: true
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    DeviceListResponse:
+      type: object
+      required: [devices, high_watermark]
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/DevicePublic'
+        high_watermark:
+          type: integer
+          format: int64
+
   EncryptedAttachmentUpload:
     type: object
     additionalProperties: false
@@ -277,12 +555,16 @@ paths:
   /v1/accounts/me:
     get:
       summary: Get Account State
-      description: Returns active key version, keyring version, rotation state, device info, 7-day offline lease policy (`sync_policy`), and key wraps.
+      description: Returns active key version, keyring version, rotation state, device info, account high watermark and live-item initialization state, 7-day offline lease policy (`sync_policy`), and key wraps.
       security:
         - NPSSv1Auth: []
       responses:
         '200':
           description: Account metadata, 7-day offline lease policy, and key wraps.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountMeResponse'
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -316,12 +598,16 @@ paths:
   /v1/devices:
     get:
       summary: List Devices
-      description: Returns all enrolled devices with active status, last_seen_at, first_sync_at, and acked key versions.
+      description: Returns enrolled devices with activity and acknowledged sync cursors, plus the account high watermark for determining which devices are behind.
       security:
         - NPSSv1Auth: []
       responses:
         '200':
-          description: Device list.
+          description: Device list and current account sync high watermark.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceListResponse'
 
   /v1/devices/{device_id}:
     delete:
@@ -529,22 +815,41 @@ paths:
   /v1/sync/pull:
     post:
       summary: Multi-Page Sync Pull
-      description: Fetches live vault items and tombstones using cursors, session management, and continuation tokens. Accepts `checkpoint == 0` (full snapshot) or any `checkpoint <= last_seen_seq` above `tombstone_floor_seq` and `change_floor_seq`. Tombstones include an account-identity signature when available; legacy tombstones may omit it and should not be applied without verification.
+      description: Fetches live vault items and tombstones using cursors, session management, and continuation tokens. Accepts `checkpoint == 0` (full snapshot) or any `checkpoint <= last_seen_seq` above `tombstone_floor_seq` and `change_floor_seq`. Tombstones include an account-identity signature when available; legacy tombstones may omit it and should not be applied without verification. On the final page the response includes `checkpoint_digest` (incremental live-item digest, 32 hex chars) and may include the opaque client-supplied `checkpoint_mac` stored with the matching digest and seq. Servers advertise `sync.checkpoint_digest.v1` in `/v1/accounts/me` capabilities.
       security:
         - NPSSv1Auth: []
       responses:
         '200':
-          description: Items page with continuation token and cryptographic page receipt.
+          description: Items page with continuation token, cryptographic page receipt, optional final-page `checkpoint_digest` and `checkpoint_mac`.
 
   /v1/sync/ack:
     post:
       summary: Acknowledge Sync Page Receipt
-      description: Confirms page delivery and advances the device's last_seen_seq checkpoint.
+      description: Confirms page delivery and advances the device's last_seen_seq checkpoint. The request may include optional `checkpoint_mac` on the final page; the server stores it opaquely for `(terminal_seq, digest)` and returns it on later matching pulls.
       security:
         - NPSSv1Auth: []
       responses:
         '200':
           description: Page receipt acknowledged.
+
+  /v1/sync/items/{item_id}:
+    get:
+      summary: Get Authoritative Sync Item
+      description: Returns the current authoritative state of one vault item (including tombstone state) for this account. Clients fetch this after a push `base_version_conflict` or `item_deleted` to materialize the remote value as a local-only conflict copy without overwriting the local item.
+      security:
+        - NPSSv1Auth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Authoritative item state (`item_id`, `version`, `seq`, `deleted`, optional `key_version`, optional `blob`, `updated_at`).
+        '404':
+          $ref: '#/components/responses/Error'
 
   /v1/sync/events:
     get:

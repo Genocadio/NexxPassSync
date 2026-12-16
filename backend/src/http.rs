@@ -71,6 +71,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::get(crate::sync::handle_sync_events),
         )
         .route("/sync/pull", post(crate::pull::handle_sync_pull))
+        .route(
+            "/sync/items/{item_id}",
+            axum::routing::get(crate::pull::handle_get_sync_item),
+        )
         .route("/sync/ack", post(crate::pull::handle_sync_ack))
         .route("/rotation/start", post(crate::rotation::start_rotation))
         .route(

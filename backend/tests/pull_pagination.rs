@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 struct TestEnv {
     router: axum::Router,
+    state: AppState,
     identity_key: SigningKey,
     device_key: SigningKey,
     account_id: [u8; 32],
@@ -168,6 +169,7 @@ async fn setup() -> Option<TestEnv> {
 
     Some(TestEnv {
         router,
+        state,
         identity_key,
         device_key,
         account_id,
@@ -191,6 +193,23 @@ impl TestEnv {
         assert_eq!(res.status(), StatusCode::OK, "POST {path} rejected");
         let raw = to_bytes(res.into_body(), 2 * 1024 * 1024).await.unwrap();
         serde_json::from_slice(&raw).unwrap()
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, serde_json::Value) {
+        let req = sign_request(
+            "GET",
+            path,
+            &[],
+            &self.device_key,
+            &self.account_id,
+            Some(self.device_id),
+            false,
+        );
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let raw = to_bytes(res.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+        (status, value)
     }
 
     async fn put(&self, item_id: Uuid, base_version: u64) {
@@ -369,4 +388,71 @@ async fn pull_full_snapshot_survives_tombstone_filtered_page() {
         "full snapshot must omit tombstoned items"
     );
     assert_eq!(checkpoint, 5, "checkpoint must reach H after full delivery");
+}
+
+
+/// P0-4/P0-7/P0-9: legacy accounts get a digest baseline via migration, pull
+/// returns the incremental digest, the final ACK stores the opaque MAC for the
+/// matching (seq, digest), and the conflict endpoint serves authoritative state.
+#[tokio::test]
+async fn pull_digest_backfill_mac_roundtrip_and_item_lookup() {
+    let Some(env) = setup().await else {
+        return;
+    };
+
+    let item = Uuid::new_v4();
+    env.put(item, 0).await; // seq 1, version 1
+
+    // Simulate a pre-P0-7 account row without a digest baseline.
+    sqlx::query(
+        "UPDATE accounts SET checkpoint_digest = NULL, checkpoint_mac = NULL, \
+         checkpoint_mac_seq = NULL, checkpoint_mac_digest = NULL WHERE account_id = $1",
+    )
+    .bind(env.account_id.to_vec())
+    .execute(&env.state.database)
+    .await
+    .unwrap();
+
+    env.state.migrate().await.unwrap();
+    env.state.migrate().await.unwrap(); // replay must be idempotent
+
+    let mut expected = nexxpass_sync_server::digest::zero_digest();
+    nexxpass_sync_server::digest::digest_add(
+        &mut expected,
+        &nexxpass_sync_server::digest::item_term(&item, 1),
+    );
+    let expected_hex = nexxpass_sync_server::digest::digest_hex(&expected);
+
+    let page = env
+        .post("/v1/sync/pull", serde_json::json!({ "checkpoint": 0 }))
+        .await;
+    assert_eq!(page["done"], true);
+    assert_eq!(page["checkpoint_digest"], expected_hex);
+
+    let mac = "clientMac_abc-123";
+    let ack = env
+        .post(
+            "/v1/sync/ack",
+            serde_json::json!({
+                "sync_session_id": page["sync_session_id"],
+                "terminal_seq": page["page_cursor"],
+                "page_receipt": page["page_receipt"],
+                "checkpoint_mac": mac,
+            }),
+        )
+        .await;
+    assert_eq!(ack["last_seen_seq"], 1);
+
+    let after = env
+        .post("/v1/sync/pull", serde_json::json!({ "checkpoint": 1 }))
+        .await;
+    assert_eq!(after["checkpoint_digest"], expected_hex);
+    assert_eq!(after["checkpoint_mac"], mac);
+
+    let (status, item_state) = env.get(&format!("/v1/sync/items/{item}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_state["item_id"], item.to_string());
+    assert_eq!(item_state["version"], 1);
+    assert_eq!(item_state["deleted"], false);
+    assert!(item_state["blob"].is_string());
 }

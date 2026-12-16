@@ -3,6 +3,7 @@ pub mod attachment;
 pub mod auth;
 pub mod config;
 pub mod device;
+pub mod digest;
 pub mod error;
 pub mod health;
 pub mod http;

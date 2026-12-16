@@ -27,6 +27,10 @@ pub struct AccountMeResponse {
     rotation: RotationInfo,
     device: DeviceInfo,
     checkpoint: Checkpoint,
+    high_watermark: i64,
+    has_synced_items: bool,
+    protocol_version: u32,
+    capabilities: Vec<&'static str>,
     sync_policy: SyncPolicyInfo,
     wraps: Vec<KeyWrap>,
     events: Vec<AccountEvent>,
@@ -55,6 +59,7 @@ struct DeviceInfo {
     acked_key_version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revoked_at: Option<String>,
+    is_account_creator: bool,
 }
 
 #[derive(Serialize)]
@@ -114,8 +119,13 @@ pub async fn get_account_me(
         "SELECT a.status, a.identity_ed25519_pub, a.identity_x25519_pub, \
                 a.derivation_version, a.active_key_version, a.keyring_version, \
                 to_char(a.deletion_requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS deletion_requested_at, \
-                a.tombstone_floor_seq, a.change_floor_seq, d.last_seen_seq, \
+                a.tombstone_floor_seq, a.change_floor_seq, a.seq_counter, d.last_seen_seq, \
+                EXISTS(SELECT 1 FROM items i WHERE i.account_id = a.account_id AND i.deleted = FALSE) AS has_synced_items, \
                 d.acked_key_version, \
+                CASE \
+                    WHEN a.creator_device_id IS NOT NULL THEN d.device_id = a.creator_device_id \
+                    ELSE d.created_at = (SELECT MIN(d2.created_at) FROM devices d2 WHERE d2.account_id = a.account_id) \
+                END AS is_account_creator, \
                 to_char(d.first_sync_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS first_sync_at, \
                 to_char(d.last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_seen_at, \
                 to_char(d.revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS revoked_at \
@@ -138,9 +148,12 @@ pub async fn get_account_me(
     let last_seen_seq: i64 = row.try_get("last_seen_seq")?;
     let tombstone_floor_seq: i64 = row.try_get("tombstone_floor_seq")?;
     let change_floor_seq: i64 = row.try_get("change_floor_seq")?;
+    let high_watermark: i64 = row.try_get("seq_counter")?;
+    let has_synced_items: bool = row.try_get("has_synced_items")?;
     let first_sync_at: Option<String> = row.try_get("first_sync_at")?;
     let last_seen_at: Option<String> = row.try_get("last_seen_at")?;
     let acked_key_version: Option<i64> = row.try_get("acked_key_version")?;
+    let is_account_creator: bool = row.try_get("is_account_creator")?;
     let revoked_at: Option<String> = row.try_get("revoked_at")?;
     if revoked_at.is_some() {
         return Err(AppError::DeviceRevoked);
@@ -228,12 +241,19 @@ pub async fn get_account_me(
             last_seen_at,
             acked_key_version,
             revoked_at,
+            is_account_creator,
         },
         checkpoint: Checkpoint {
             last_seen_seq,
             tombstone_floor_seq,
             change_floor_seq,
         },
+        high_watermark,
+        has_synced_items,
+        // Additive negotiation metadata. Legacy clients ignore these fields;
+        // new features are only enabled when advertised in `capabilities`.
+        protocol_version: 1,
+        capabilities: vec!["sync.checkpoint_digest.v1"],
         sync_policy: SyncPolicyInfo {
             server_time_unix,
             offline_lease_seconds: OFFLINE_LEASE_SECONDS,

@@ -78,6 +78,48 @@ impl AppState {
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        sqlx::migrate!("./migrations").run(&self.database).await
+        sqlx::migrate!("./migrations").run(&self.database).await?;
+        self.backfill_checkpoint_digests().await?;
+        Ok(())
+    }
+
+    /// P0-7: give every pre-existing account a correct `(seq, digest)` baseline
+    /// before digest verification is enforced. Idempotent: only accounts with a
+    /// NULL digest are backfilled.
+    async fn backfill_checkpoint_digests(&self) -> Result<(), sqlx::Error> {
+        use sqlx::Row;
+        let accounts = sqlx::query(
+            "SELECT account_id FROM accounts WHERE checkpoint_digest IS NULL",
+        )
+        .fetch_all(&self.database)
+        .await?;
+        for row in accounts {
+            let account_id: Vec<u8> = row.try_get("account_id")?;
+            let items = sqlx::query(
+                "SELECT item_id, version FROM items \
+                 WHERE account_id = $1 AND deleted = FALSE",
+            )
+            .bind(&account_id)
+            .fetch_all(&self.database)
+            .await?;
+            let mut accumulator = crate::digest::zero_digest();
+            for item in items {
+                let item_id: uuid::Uuid = item.try_get("item_id")?;
+                let version: i64 = item.try_get("version")?;
+                crate::digest::digest_add(
+                    &mut accumulator,
+                    &crate::digest::item_term(&item_id, version),
+                );
+            }
+            sqlx::query(
+                "UPDATE accounts SET checkpoint_digest = $2 \
+                 WHERE account_id = $1 AND checkpoint_digest IS NULL",
+            )
+            .bind(&account_id)
+            .bind(accumulator.to_vec())
+            .execute(&self.database)
+            .await?;
+        }
+        Ok(())
     }
 }

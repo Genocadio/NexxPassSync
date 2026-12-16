@@ -96,6 +96,7 @@ pub struct DevicePublic {
 #[derive(Serialize)]
 pub struct DeviceListResponse {
     pub devices: Vec<DevicePublic>,
+    pub high_watermark: i64,
 }
 
 #[derive(Serialize)]
@@ -401,6 +402,15 @@ pub async fn list_devices(
         return Err(AppError::InvalidSignature);
     }
 
+    let account_row = sqlx::query("SELECT seq_counter FROM accounts WHERE account_id = $1")
+        .bind(&principal.account_id)
+        .fetch_optional(&state.database)
+        .await?;
+    let Some(account_row) = account_row else {
+        return Err(AppError::InvalidSignature);
+    };
+    let high_watermark: i64 = account_row.try_get("seq_counter")?;
+
     let rows = sqlx::query(
         "SELECT device_id, device_label, device_ed25519_pub, device_x25519_pub, \
                 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
@@ -408,7 +418,7 @@ pub async fn list_devices(
                 to_char(first_sync_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS first_sync_at, \
                 last_seen_seq, acked_key_version, \
                 to_char(revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS revoked_at \
-         FROM devices WHERE account_id = $1 ORDER BY created_at ASC",
+         FROM devices WHERE account_id = $1 ORDER BY created_at ASC, device_id ASC",
     )
     .bind(&principal.account_id)
     .fetch_all(&state.database)
@@ -433,7 +443,10 @@ pub async fn list_devices(
         });
     }
 
-    Ok(Json(DeviceListResponse { devices }))
+    Ok(Json(DeviceListResponse {
+        devices,
+        high_watermark,
+    }))
 }
 
 /// DELETE /v1/devices/{device_id}

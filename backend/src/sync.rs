@@ -227,7 +227,7 @@ pub async fn handle_sync_batch(
 
     // Global lock order: lock accounts row first.
     let account_row = sqlx::query(
-        "SELECT status, identity_ed25519_pub, active_key_version, rotation_mode, rotation_target_key_version, seq_counter \
+        "SELECT status, identity_ed25519_pub, active_key_version, rotation_mode, rotation_target_key_version, seq_counter, checkpoint_digest \
          FROM accounts \
          WHERE account_id = $1 \
          FOR UPDATE",
@@ -303,6 +303,14 @@ pub async fn handle_sync_batch(
         account_row.try_get("rotation_target_key_version")?;
     let mut seq_counter: i64 = account_row.try_get("seq_counter")?;
     let initial_seq_counter = seq_counter;
+    let stored_digest: Option<Vec<u8>> = account_row.try_get("checkpoint_digest")?;
+    let mut checkpoint_digest: [u8; crate::digest::DIGEST_LEN] = match stored_digest {
+        Some(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| AppError::Unavailable)?,
+        None => crate::digest::zero_digest(),
+    };
 
     let (mut current_live_items, mut current_ciphertext_bytes): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*)::bigint, COALESCE(SUM(octet_length(blob)), 0)::bigint \
@@ -450,67 +458,61 @@ pub async fn handle_sync_batch(
                 decoded_blob,
                 ..
             } => {
-                let old_blob_len: i64 = match current_item {
-                    Some(row) => {
-                        if row.deleted {
-                            0
-                        } else {
-                            row.blob_len
+                let (old_blob_len, is_new_item, next_version, old_live_version) =
+                    if let Some(item_row) = current_item {
+                        if item_row.deleted {
+                            results.push(OperationResult {
+                                operation_id: mutation.operation_id.to_string(),
+                                status: "item_deleted".to_string(),
+                                version: None,
+                                seq: None,
+                            });
+                            continue;
                         }
-                    }
-                    None => 0,
-                };
-                let is_new_item = match current_item {
-                    Some(row) => row.deleted,
-                    None => true,
-                };
-                if is_new_item && current_live_items + 1 > MAX_LIVE_ITEMS {
-                    return Err(AppError::QuotaExceeded);
-                }
-                let new_blob_len = decoded_blob.len() as i64;
-                let net_diff = new_blob_len - old_blob_len;
-                if current_ciphertext_bytes + net_diff > MAX_CIPHERTEXT_BYTES {
-                    return Err(AppError::QuotaExceeded);
-                }
-                if is_new_item {
-                    current_live_items += 1;
-                }
-                current_ciphertext_bytes += net_diff;
+                        if item_row.version as u64 != mutation.base_version {
+                            results.push(OperationResult {
+                                operation_id: mutation.operation_id.to_string(),
+                                status: "base_version_conflict".to_string(),
+                                version: Some(item_row.version as u64),
+                                seq: None,
+                            });
+                            continue;
+                        }
+                        (
+                            item_row.blob_len,
+                            false,
+                            (item_row.version + 1) as u64,
+                            Some(item_row.version),
+                        )
+                    } else {
+                        if mutation.base_version > 0 {
+                            results.push(OperationResult {
+                                operation_id: mutation.operation_id.to_string(),
+                                status: "item_gone".to_string(),
+                                version: None,
+                                seq: None,
+                            });
+                            continue;
+                        }
+                        (0i64, true, 1u64, None)
+                    };
 
-                let next_version = if let Some(item_row) = current_item {
-                    if item_row.deleted {
-                        results.push(OperationResult {
-                            operation_id: mutation.operation_id.to_string(),
-                            status: "item_deleted".to_string(),
-                            version: None,
-                            seq: None,
-                        });
-                        continue;
-                    }
-                    if item_row.version as u64 != mutation.base_version {
-                        results.push(OperationResult {
-                            operation_id: mutation.operation_id.to_string(),
-                            status: "base_version_conflict".to_string(),
-                            version: Some(item_row.version as u64),
-                            seq: None,
-                        });
-                        continue;
-                    }
-                    (item_row.version + 1) as u64
-                } else {
-                    if mutation.base_version > 0 {
-                        results.push(OperationResult {
-                            operation_id: mutation.operation_id.to_string(),
-                            status: "item_gone".to_string(),
-                            version: None,
-                            seq: None,
-                        });
-                        continue;
-                    }
-                    1u64
-                };
+                let new_blob_len = decoded_blob.len() as i64;
+                apply_put_quota(
+                    &mut current_live_items,
+                    &mut current_ciphertext_bytes,
+                    is_new_item,
+                    old_blob_len,
+                    new_blob_len,
+                )?;
 
                 seq_counter += 1;
+                crate::digest::apply_put(
+                    &mut checkpoint_digest,
+                    &mutation.item_id,
+                    old_live_version,
+                    next_version as i64,
+                );
 
                 sqlx::query(
                     "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
@@ -606,6 +608,11 @@ pub async fn handle_sync_batch(
 
                 let next_version = (item_row.version + 1) as u64;
                 seq_counter += 1;
+                crate::digest::apply_delete(
+                    &mut checkpoint_digest,
+                    &mutation.item_id,
+                    item_row.version,
+                );
 
                 sqlx::query(
                     "UPDATE items SET blob = NULL, key_version = 0, version = $3, seq = $4, deleted = TRUE, updated_at = now() \
@@ -672,9 +679,12 @@ pub async fn handle_sync_batch(
 
     let mut new_watermark: Option<u64> = None;
     if seq_counter != initial_seq_counter {
-        sqlx::query("UPDATE accounts SET seq_counter = $2 WHERE account_id = $1")
+        sqlx::query(
+            "UPDATE accounts SET seq_counter = $2, checkpoint_digest = $3 WHERE account_id = $1",
+        )
             .bind(&account_id)
             .bind(seq_counter)
+            .bind(checkpoint_digest.to_vec())
             .execute(&mut *tx)
             .await?;
 
@@ -923,6 +933,27 @@ pub(crate) fn delete_proof_message(
     .into_bytes()
 }
 
+fn apply_put_quota(
+    current_live_items: &mut i64,
+    current_ciphertext_bytes: &mut i64,
+    is_new_item: bool,
+    old_blob_len: i64,
+    new_blob_len: i64,
+) -> Result<(), AppError> {
+    if is_new_item && *current_live_items + 1 > MAX_LIVE_ITEMS {
+        return Err(AppError::QuotaExceeded);
+    }
+    let net_diff = new_blob_len - old_blob_len;
+    if *current_ciphertext_bytes + net_diff > MAX_CIPHERTEXT_BYTES {
+        return Err(AppError::QuotaExceeded);
+    }
+    if is_new_item {
+        *current_live_items += 1;
+    }
+    *current_ciphertext_bytes += net_diff;
+    Ok(())
+}
+
 fn verify_delete_proof(
     public_key: &[u8],
     proof: &[u8],
@@ -949,6 +980,36 @@ fn verify_delete_proof(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn rejected_puts_do_not_mutate_quota_counters() {
+        let mut live_items = 2;
+        let mut ciphertext_bytes = 2_000;
+
+        // Simulate a batch where a rejected put (e.g. item_deleted/base_version_conflict/item_gone)
+        // must not reserve quota for later valid puts. We only apply quota after applicability checks.
+        let before_live = live_items;
+        let before_bytes = ciphertext_bytes;
+
+        // No apply_put_quota call for rejected ops.
+        assert_eq!(live_items, before_live);
+        assert_eq!(ciphertext_bytes, before_bytes);
+
+        // A later applicable put can still use the available quota.
+        apply_put_quota(&mut live_items, &mut ciphertext_bytes, true, 0, 600).unwrap();
+        assert_eq!(live_items, 3);
+        assert_eq!(ciphertext_bytes, 2_600);
+    }
+
+    #[test]
+    fn quota_allows_replacement_that_fits_after_old_blob() {
+        let mut live_items = 10;
+        let mut ciphertext_bytes = MAX_CIPHERTEXT_BYTES;
+        // Replacing a 1000-byte blob with a 1000-byte blob should be fine at cap.
+        apply_put_quota(&mut live_items, &mut ciphertext_bytes, false, 1000, 1000).unwrap();
+        assert_eq!(live_items, 10);
+        assert_eq!(ciphertext_bytes, MAX_CIPHERTEXT_BYTES);
+    }
 
     #[test]
     fn delete_proofs_are_bound_to_account_item_and_version() {

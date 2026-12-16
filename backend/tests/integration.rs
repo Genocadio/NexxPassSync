@@ -188,6 +188,11 @@ async fn test_full_batch_sync_lifecycle() {
     );
     let me_res = router.clone().oneshot(me_req).await.unwrap();
     assert_eq!(me_res.status(), StatusCode::OK);
+    let me_body = to_bytes(me_res.into_body(), 1024 * 1024).await.unwrap();
+    let me_json: serde_json::Value = serde_json::from_slice(&me_body).unwrap();
+    assert_eq!(me_json["protocol_version"], 1);
+    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 0);
+    assert_eq!(me_json["high_watermark"], 0);
 
     // Test POST /v1/sync/batch with put operation
     let item_id_1 = Uuid::new_v4();
@@ -505,6 +510,12 @@ async fn test_full_batch_sync_lifecycle() {
     let me_body_2 = to_bytes(me_res_2.into_body(), 1024 * 1024).await.unwrap();
     let me_json_2: serde_json::Value = serde_json::from_slice(&me_body_2).unwrap();
     assert!(me_json_2["device"]["first_sync_at"].is_string());
+    assert!(me_json_2["high_watermark"].as_u64().is_some());
+    assert_eq!(me_json_2["has_synced_items"].as_bool(), Some(true));
+    assert_eq!(
+        me_json_2["device"]["is_account_creator"].as_bool(),
+        Some(false)
+    );
     assert_eq!(
         me_json_2["checkpoint"]["last_seen_seq"].as_u64().unwrap(),
         high_watermark
@@ -2085,6 +2096,10 @@ async fn test_active_device_quota() {
         err_json["error"]["code"].as_str().unwrap(),
         "quota_exceeded"
     );
+    assert_eq!(
+        err_json["error"]["code_canonical"].as_str().unwrap(),
+        "QUOTA_EXCEEDED"
+    );
 }
 
 #[tokio::test]
@@ -2189,6 +2204,7 @@ async fn test_device_live_last_seen_at_tracking() {
     let list_json: serde_json::Value =
         serde_json::from_slice(&to_bytes(list_res.into_body(), 1024 * 1024).await.unwrap())
             .unwrap();
+    assert_eq!(list_json["high_watermark"].as_i64().unwrap(), 0);
     let initial_last_seen = list_json["devices"][0]["last_seen_at"]
         .as_str()
         .unwrap()
@@ -2238,6 +2254,7 @@ async fn test_device_live_last_seen_at_tracking() {
     let list_json2: serde_json::Value =
         serde_json::from_slice(&to_bytes(list_res2.into_body(), 1024 * 1024).await.unwrap())
             .unwrap();
+    assert_eq!(list_json2["high_watermark"].as_i64().unwrap(), 1);
     let updated_last_seen = list_json2["devices"][0]["last_seen_at"]
         .as_str()
         .unwrap()
@@ -2997,4 +3014,131 @@ async fn test_pull_checkpoint_tolerance_and_push_new_watermark() {
         router.clone().oneshot(pull_bad_req).await.unwrap().status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn rejected_put_does_not_consume_quota_for_a_later_valid_put() {
+    let Some((router, state)) = setup_test_app().await else {
+        return;
+    };
+
+    let identity_key = make_signing_key(0x31);
+    let device_key = make_signing_key(0x32);
+    let account_id: [u8; 32] = Uuid::new_v4()
+        .as_bytes()
+        .iter()
+        .chain(Uuid::new_v4().as_bytes())
+        .copied()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let device_id = Uuid::new_v4();
+
+    let reg_body = serde_json::json!({
+        "account_id": URL_SAFE_NO_PAD.encode(account_id),
+        "identity_ed25519_pub": URL_SAFE_NO_PAD.encode(identity_key.verifying_key().to_bytes()),
+        "identity_x25519_pub": URL_SAFE_NO_PAD.encode([0x55; 32]),
+        "derivation_version": 1,
+        "device": {
+            "device_id": device_id.to_string(),
+            "device_ed25519_pub": URL_SAFE_NO_PAD.encode(device_key.verifying_key().to_bytes()),
+            "device_x25519_pub": URL_SAFE_NO_PAD.encode([0x66; 32]),
+            "device_label": "Quota Regression Device",
+            "wrap": URL_SAFE_NO_PAD.encode([0x44; 105]),
+        },
+        "recovery_wrap": URL_SAFE_NO_PAD.encode([0x33; 105]),
+    });
+    let reg_req = sign_request(
+        "POST",
+        "/v1/accounts",
+        &serde_json::to_vec(&reg_body).unwrap(),
+        &identity_key,
+        &account_id,
+        None,
+        true,
+    );
+    assert_eq!(
+        router.clone().oneshot(reg_req).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+
+    const MAX_CIPHERTEXT_BYTES: i64 = 50 * 1024 * 1024;
+    const REJECTED_BLOB_BYTES: usize = 60 * 1024;
+    const VALID_BLOB_BYTES: usize = 60 * 1024;
+    // Fill the account so the rejected put itself fits, but counting it would
+    // push the following valid put over the cap. The old implementation mutated
+    // quota counters before the `item_deleted` check and returned 429 here.
+    let existing_blob_len =
+        (MAX_CIPHERTEXT_BYTES as usize) - REJECTED_BLOB_BYTES - VALID_BLOB_BYTES / 2;
+    let existing_item_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
+         VALUES ($1, $2, $3, 1, 1, 1, FALSE, now())",
+    )
+    .bind(&account_id[..])
+    .bind(existing_item_id)
+    .bind(vec![0x77u8; existing_blob_len])
+    .execute(&state.database)
+    .await
+    .unwrap();
+
+    let deleted_item_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
+         VALUES ($1, $2, $3, 1, 1, 2, TRUE, now())",
+    )
+    .bind(&account_id[..])
+    .bind(deleted_item_id)
+    .bind(Vec::<u8>::new())
+    .execute(&state.database)
+    .await
+    .unwrap();
+
+    sqlx::query("UPDATE accounts SET seq_counter = 2 WHERE account_id = $1")
+        .bind(&account_id[..])
+        .execute(&state.database)
+        .await
+        .unwrap();
+
+    let valid_item_id = Uuid::new_v4();
+    let batch_body = serde_json::json!({
+        "operations": [
+            {
+                "op": "put",
+                "operation_id": Uuid::new_v4().to_string(),
+                "item_id": deleted_item_id.to_string(),
+                "base_version": 1,
+                "key_version": 1,
+                "blob": URL_SAFE_NO_PAD.encode(vec![0x88u8; REJECTED_BLOB_BYTES]),
+            },
+            {
+                "op": "put",
+                "operation_id": Uuid::new_v4().to_string(),
+                "item_id": valid_item_id.to_string(),
+                "base_version": 0,
+                "key_version": 1,
+                "blob": URL_SAFE_NO_PAD.encode(vec![0x99u8; VALID_BLOB_BYTES]),
+            }
+        ]
+    });
+    let req = sign_request(
+        "POST",
+        "/v1/sync/batch",
+        &serde_json::to_vec(&batch_body).unwrap(),
+        &device_key,
+        &account_id,
+        Some(device_id),
+        false,
+    );
+    let res = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "a rejected put must not consume quota for the next put"
+    );
+    let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+    let response: BatchResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results[0].status, "item_deleted");
+    assert_eq!(response.results[1].status, "applied");
 }
