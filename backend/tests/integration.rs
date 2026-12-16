@@ -191,17 +191,12 @@ async fn test_full_batch_sync_lifecycle() {
     let me_body = to_bytes(me_res.into_body(), 1024 * 1024).await.unwrap();
     let me_json: serde_json::Value = serde_json::from_slice(&me_body).unwrap();
     assert_eq!(me_json["protocol_version"], 1);
-    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 2);
+    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 1);
     assert!(me_json["capabilities"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v == "pull_by_checkpoint"));
-    assert!(me_json["capabilities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "tombstone_retention"));
+        .any(|v| v == "sync.checkpoint_digest.v1"));
     assert_eq!(me_json["high_watermark"], 0);
 
     // Test POST /v1/sync/batch with put operation
@@ -3103,11 +3098,10 @@ async fn rejected_put_does_not_consume_quota_for_a_later_valid_put() {
     let deleted_seq = seq;
     sqlx::query(
         "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
-         VALUES ($1, $2, $3, 1, 1, $4, TRUE, now())",
+         VALUES ($1, $2, NULL, 0, 1, $3, TRUE, now())",
     )
     .bind(&account_id[..])
     .bind(deleted_item_id)
-    .bind(Vec::<u8>::new())
     .bind(deleted_seq)
     .execute(&state.database)
     .await

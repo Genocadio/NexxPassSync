@@ -712,6 +712,19 @@ pub async fn purge_deleted_accounts(pool: &PgPool) -> Result<u64, sqlx::Error> {
         .execute(&mut *tx)
         .await?;
 
+        // These FKs point at devices without ON DELETE CASCADE. When the account
+        // is deleted, Postgres cascades to devices first and would otherwise
+        // reject the delete while events/participants still reference them.
+        sqlx::query("DELETE FROM account_events WHERE account_id = $1")
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM rotation_participants WHERE account_id = $1")
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+
         sqlx::query("DELETE FROM accounts WHERE account_id = $1")
             .bind(&account_id)
             .execute(&mut *tx)
