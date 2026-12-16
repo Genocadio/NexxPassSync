@@ -191,7 +191,17 @@ async fn test_full_batch_sync_lifecycle() {
     let me_body = to_bytes(me_res.into_body(), 1024 * 1024).await.unwrap();
     let me_json: serde_json::Value = serde_json::from_slice(&me_body).unwrap();
     assert_eq!(me_json["protocol_version"], 1);
-    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 0);
+    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 2);
+    assert!(me_json["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "pull_by_checkpoint"));
+    assert!(me_json["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "tombstone_retention"));
     assert_eq!(me_json["high_watermark"], 0);
 
     // Test POST /v1/sync/batch with put operation
@@ -3062,40 +3072,50 @@ async fn rejected_put_does_not_consume_quota_for_a_later_valid_put() {
         StatusCode::CREATED
     );
 
-    const MAX_CIPHERTEXT_BYTES: i64 = 50 * 1024 * 1024;
-    const REJECTED_BLOB_BYTES: usize = 60 * 1024;
-    const VALID_BLOB_BYTES: usize = 60 * 1024;
+    const MAX_CIPHERTEXT_BYTES: usize = 50 * 1024 * 1024;
+    const REJECTED_BLOB_BYTES: usize = 1024;
+    const VALID_BLOB_BYTES: usize = 1024;
     // Fill the account so the rejected put itself fits, but counting it would
     // push the following valid put over the cap. The old implementation mutated
     // quota counters before the `item_deleted` check and returned 429 here.
-    let existing_blob_len =
-        (MAX_CIPHERTEXT_BYTES as usize) - REJECTED_BLOB_BYTES - VALID_BLOB_BYTES / 2;
-    let existing_item_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
-         VALUES ($1, $2, $3, 1, 1, 1, FALSE, now())",
-    )
-    .bind(&account_id[..])
-    .bind(existing_item_id)
-    .bind(vec![0x77u8; existing_blob_len])
-    .execute(&state.database)
-    .await
-    .unwrap();
+    let target_existing = MAX_CIPHERTEXT_BYTES - REJECTED_BLOB_BYTES - VALID_BLOB_BYTES / 2;
+    let chunk: usize = 60 * 1024;
+    let mut inserted: usize = 0;
+    let mut seq: i64 = 1;
+    while inserted < target_existing {
+        let len = std::cmp::min(chunk, target_existing - inserted);
+        sqlx::query(
+            "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
+             VALUES ($1, $2, $3, 1, 1, $4, FALSE, now())",
+        )
+        .bind(&account_id[..])
+        .bind(Uuid::new_v4())
+        .bind(vec![0x77u8; len])
+        .bind(seq)
+        .execute(&state.database)
+        .await
+        .unwrap();
+        inserted += len;
+        seq += 1;
+    }
 
     let deleted_item_id = Uuid::new_v4();
+    let deleted_seq = seq;
     sqlx::query(
         "INSERT INTO items (account_id, item_id, blob, key_version, version, seq, deleted, updated_at) \
-         VALUES ($1, $2, $3, 1, 1, 2, TRUE, now())",
+         VALUES ($1, $2, $3, 1, 1, $4, TRUE, now())",
     )
     .bind(&account_id[..])
     .bind(deleted_item_id)
     .bind(Vec::<u8>::new())
+    .bind(deleted_seq)
     .execute(&state.database)
     .await
     .unwrap();
 
-    sqlx::query("UPDATE accounts SET seq_counter = 2 WHERE account_id = $1")
+    sqlx::query("UPDATE accounts SET seq_counter = $2 WHERE account_id = $1")
         .bind(&account_id[..])
+        .bind(deleted_seq)
         .execute(&state.database)
         .await
         .unwrap();
