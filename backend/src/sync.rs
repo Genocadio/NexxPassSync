@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(ciphertext_bytes, before_bytes);
 
         // A later applicable put can still use the available quota.
-        apply_put_quota(&mut live_items, &mut ciphertext_bytes, true, 0, 600).unwrap();
+        assert!(apply_put_quota(&mut live_items, &mut ciphertext_bytes, true, 0, 600).is_ok());
         assert_eq!(live_items, 3);
         assert_eq!(ciphertext_bytes, 2_600);
     }
@@ -1006,7 +1006,7 @@ mod tests {
         let mut live_items = 10;
         let mut ciphertext_bytes = MAX_CIPHERTEXT_BYTES;
         // Replacing a 1000-byte blob with a 1000-byte blob should be fine at cap.
-        apply_put_quota(&mut live_items, &mut ciphertext_bytes, false, 1000, 1000).unwrap();
+        assert!(apply_put_quota(&mut live_items, &mut ciphertext_bytes, false, 1000, 1000).is_ok());
         assert_eq!(live_items, 10);
         assert_eq!(ciphertext_bytes, MAX_CIPHERTEXT_BYTES);
     }
