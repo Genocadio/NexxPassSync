@@ -88,11 +88,10 @@ impl AppState {
     /// NULL digest are backfilled.
     async fn backfill_checkpoint_digests(&self) -> Result<(), sqlx::Error> {
         use sqlx::Row;
-        let accounts = sqlx::query(
-            "SELECT account_id FROM accounts WHERE checkpoint_digest IS NULL",
-        )
-        .fetch_all(&self.database)
-        .await?;
+        let accounts =
+            sqlx::query("SELECT account_id FROM accounts WHERE checkpoint_digest IS NULL")
+                .fetch_all(&self.database)
+                .await?;
         for row in accounts {
             let account_id: Vec<u8> = row.try_get("account_id")?;
             let items = sqlx::query(

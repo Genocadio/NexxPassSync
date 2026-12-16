@@ -585,7 +585,10 @@ pub async fn handle_sync_pull(
     let stored_mac_digest: Option<String> = account_row.try_get("checkpoint_mac_digest")?;
     let checkpoint_mac = match (stored_mac, stored_mac_seq, stored_mac_digest) {
         (Some(mac), Some(seq), Some(digest))
-            if seq == high_watermark && digest == session_digest_hex => Some(mac),
+            if seq == high_watermark && digest == session_digest_hex =>
+        {
+            Some(mac)
+        }
         _ => None,
     };
 

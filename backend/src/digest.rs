@@ -66,11 +66,7 @@ pub fn apply_put(
     digest_add(accumulator, &item_term(item_id, new_version));
 }
 
-pub fn apply_delete(
-    accumulator: &mut [u8; DIGEST_LEN],
-    item_id: &Uuid,
-    old_version: i64,
-) {
+pub fn apply_delete(accumulator: &mut [u8; DIGEST_LEN], item_id: &Uuid, old_version: i64) {
     digest_sub(accumulator, &item_term(item_id, old_version));
 }
 

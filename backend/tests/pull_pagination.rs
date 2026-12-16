@@ -390,7 +390,6 @@ async fn pull_full_snapshot_survives_tombstone_filtered_page() {
     assert_eq!(checkpoint, 5, "checkpoint must reach H after full delivery");
 }
 
-
 /// P0-4/P0-7/P0-9: legacy accounts get a digest baseline via migration, pull
 /// returns the incremental digest, the final ACK stores the opaque MAC for the
 /// matching (seq, digest), and the conflict endpoint serves authoritative state.

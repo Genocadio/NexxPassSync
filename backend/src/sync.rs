@@ -682,11 +682,11 @@ pub async fn handle_sync_batch(
         sqlx::query(
             "UPDATE accounts SET seq_counter = $2, checkpoint_digest = $3 WHERE account_id = $1",
         )
-            .bind(&account_id)
-            .bind(seq_counter)
-            .bind(checkpoint_digest.to_vec())
-            .execute(&mut *tx)
-            .await?;
+        .bind(&account_id)
+        .bind(seq_counter)
+        .bind(checkpoint_digest.to_vec())
+        .execute(&mut *tx)
+        .await?;
 
         // If the pushing device was already caught up to `initial_seq_counter`
         // (no other device wrote in between), advance its checkpoint directly to
