@@ -27,6 +27,23 @@ pub struct ChallengeRequest {
     pub device_ed25519_pub: String,
     pub device_x25519_pub: String,
     pub device_label: String,
+    #[serde(default)]
+    pub invite_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PendingPairingItem {
+    pub pairing_id: String,
+    pub device_id: String,
+    pub device_label: String,
+    pub device_ed25519_pub: String,
+    pub device_x25519_pub: String,
+    pub expires_at: String,
+}
+
+#[derive(Serialize)]
+pub struct PendingPairingsResponse {
+    pub pairings: Vec<PendingPairingItem>,
 }
 
 #[derive(Serialize)]
@@ -110,6 +127,10 @@ pub async fn create_pairing_challenge(
     )?;
 
     let device_id = parse_canonical_uuid(&request.device_id)?;
+    let invite_id = match request.invite_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(parse_canonical_uuid(raw)?),
+        _ => None,
+    };
     let ed25519_pub = decode_exact(&request.device_ed25519_pub, 32)?;
     let x25519_pub = decode_exact(&request.device_x25519_pub, 32)?;
     validate_ed25519_public_key(&ed25519_pub)?;
@@ -139,14 +160,18 @@ pub async fn create_pairing_challenge(
     .await?;
     sqlx::query(
         "INSERT INTO pairing_challenges \
-         (pairing_id, target_account_id, device_id, device_pub_digest, device_label, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, now() + interval '5 minutes')",
+         (pairing_id, target_account_id, device_id, device_pub_digest, device_label, \
+          invite_id, device_ed25519_pub, device_x25519_pub, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '5 minutes')",
     )
     .bind(pairing_id)
     .bind(&target_account_id)
     .bind(device_id)
     .bind(device_pub_digest)
     .bind(&request.device_label)
+    .bind(invite_id)
+    .bind(&ed25519_pub)
+    .bind(&x25519_pub)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -496,6 +521,61 @@ pub async fn get_pairing_relay(
             encrypted_payload: None,
         })),
     }
+}
+
+pub async fn list_pending_pairings_for_invite(
+    State(state): State<AppState>,
+    Path(invite_id_str): Path<String>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+) -> Result<Json<PendingPairingsResponse>, AppError> {
+    let invite_id = parse_canonical_uuid(&invite_id_str)?;
+
+    state.rate_limiter.check_rate_limit(
+        &format!(
+            "pairing_pending:{}",
+            URL_SAFE_NO_PAD.encode(&principal.account_id)
+        ),
+        60,
+        std::time::Duration::from_secs(60),
+    )?;
+
+    let rows = sqlx::query(
+        "SELECT pairing_id, device_id, device_label, device_ed25519_pub, device_x25519_pub, \
+                to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at \
+         FROM pairing_challenges \
+         WHERE target_account_id = $1 \
+           AND invite_id = $2 \
+           AND status = 'pending' \
+           AND expires_at > now() \
+           AND device_ed25519_pub IS NOT NULL \
+           AND device_x25519_pub IS NOT NULL \
+         ORDER BY created_at DESC \
+         LIMIT 5",
+    )
+    .bind(&principal.account_id)
+    .bind(invite_id)
+    .fetch_all(&state.database)
+    .await?;
+
+    let mut pairings = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pairing_id: Uuid = row.try_get("pairing_id")?;
+        let device_id: Uuid = row.try_get("device_id")?;
+        let device_label: String = row.try_get("device_label")?;
+        let ed_pub: Vec<u8> = row.try_get("device_ed25519_pub")?;
+        let x_pub: Vec<u8> = row.try_get("device_x25519_pub")?;
+        let expires_at: String = row.try_get("expires_at")?;
+        pairings.push(PendingPairingItem {
+            pairing_id: pairing_id.to_string(),
+            device_id: device_id.to_string(),
+            device_label,
+            device_ed25519_pub: URL_SAFE_NO_PAD.encode(&ed_pub),
+            device_x25519_pub: URL_SAFE_NO_PAD.encode(&x_pub),
+            expires_at,
+        });
+    }
+
+    Ok(Json(PendingPairingsResponse { pairings }))
 }
 
 async fn insert_wrap(

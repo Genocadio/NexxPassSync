@@ -49,6 +49,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(crate::device::revoke_device),
         )
         .route(
+            "/pairings/pending/{invite_id}",
+            axum::routing::get(crate::pairing::list_pending_pairings_for_invite),
+        )
+        .route(
             "/pairings/{pairing_id}/approve",
             post(crate::pairing::approve_pairing),
         )
