@@ -814,6 +814,7 @@ struct SyncEventStream {
     caller_device_id: Uuid,
     terminated: bool,
     _guard: SseDropGuard,
+    _slot: crate::rate_limit::StreamSlot,
 }
 
 impl Stream for SyncEventStream {
@@ -876,6 +877,7 @@ pub async fn handle_sync_events(
         return Err(AppError::InvalidSignature);
     }
     let caller_device_id = principal.device_id.ok_or(AppError::InvalidSignature)?;
+    let slot = state.stream_counter.acquire(caller_device_id)?;
 
     // Touch device activity timestamp
     let _ = sqlx::query(
@@ -900,6 +902,7 @@ pub async fn handle_sync_events(
         caller_device_id,
         terminated: false,
         _guard: guard,
+        _slot: slot,
     };
 
     Ok(Sse::new(stream).keep_alive(

@@ -29,6 +29,13 @@ pub struct RotationStartRequest {
     pub mode: String,
     pub recovery_wrap: String,
     pub device_wraps: Vec<DeviceWrapItem>,
+    /// The target version the wraps were made for (`next_key_version` from
+    /// `GET /accounts/me`). Wraps bind the version into their associated
+    /// data, so a start that would allocate a different one (another device
+    /// started first) is refused rather than storing unreadable wraps.
+    /// Optional for older clients.
+    #[serde(default)]
+    pub expected_target_key_version: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -147,6 +154,12 @@ pub async fn start_rotation(
     }
 
     let target_key_version: i64 = account_row.try_get("next_key_version")?;
+    if request
+        .expected_target_key_version
+        .is_some_and(|expected| expected != target_key_version)
+    {
+        return Err(AppError::Conflict);
+    }
 
     let deadline_interval = if request.mode == "compromise" {
         "interval '24 hours'"

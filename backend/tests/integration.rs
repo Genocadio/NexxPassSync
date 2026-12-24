@@ -191,7 +191,14 @@ async fn test_full_batch_sync_lifecycle() {
     let me_body = to_bytes(me_res.into_body(), 1024 * 1024).await.unwrap();
     let me_json: serde_json::Value = serde_json::from_slice(&me_body).unwrap();
     assert_eq!(me_json["protocol_version"], 1);
-    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 1);
+    assert_eq!(me_json["capabilities"].as_array().unwrap().len(), 2);
+    assert!(me_json["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "rotation.expected_target.v1"));
+    // A starting device binds this version into its key wraps.
+    assert_eq!(me_json["next_key_version"], 2);
     assert!(me_json["capabilities"]
         .as_array()
         .unwrap()
@@ -1465,8 +1472,32 @@ async fn test_rotation_state_machine_routine_abort_and_mpc_complete() {
     let target_wrap = [0x88u8; 105];
     let target_wrap_b64u = URL_SAFE_NO_PAD.encode(target_wrap);
 
+    // Wraps made for the wrong version (another device started first) are
+    // refused before anything is stored.
+    let stale_body = serde_json::json!({
+        "mode": "routine",
+        "expected_target_key_version": 5,
+        "recovery_wrap": target_wrap_b64u,
+        "device_wraps": [
+            { "device_id": device_1_id.to_string(), "wrap": target_wrap_b64u },
+            { "device_id": device_2_id.to_string(), "wrap": target_wrap_b64u },
+        ]
+    });
+    let stale_req = sign_request(
+        "POST",
+        "/v1/rotation/start",
+        &serde_json::to_vec(&stale_body).unwrap(),
+        &device_1_key,
+        &account_id,
+        Some(device_1_id),
+        false,
+    );
+    let stale_res = router.clone().oneshot(stale_req).await.unwrap();
+    assert_eq!(stale_res.status(), StatusCode::CONFLICT);
+
     let start_body = serde_json::json!({
         "mode": "routine",
+        "expected_target_key_version": 2,
         "recovery_wrap": target_wrap_b64u,
         "device_wraps": [
             { "device_id": device_1_id.to_string(), "wrap": target_wrap_b64u },
@@ -3155,4 +3186,117 @@ async fn rejected_put_does_not_consume_quota_for_a_later_valid_put() {
     assert_eq!(response.results.len(), 2);
     assert_eq!(response.results[0].status, "item_deleted");
     assert_eq!(response.results[1].status, "applied");
+}
+
+/// Per-device budgets on the signed API: a device in a loop is refused with
+/// 429 and a Retry-After, and at most three live event streams per device.
+#[tokio::test]
+async fn test_rate_limits_on_signed_routes_and_stream_cap() {
+    let Some((router, _state)) = setup_test_app().await else {
+        return;
+    };
+
+    let identity_key = make_signing_key(0x91);
+    let device_key = make_signing_key(0x92);
+    let account_id: [u8; 32] = Uuid::new_v4()
+        .as_bytes()
+        .iter()
+        .chain(Uuid::new_v4().as_bytes())
+        .copied()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let device_id = Uuid::new_v4();
+    let reg_body = serde_json::json!({
+        "account_id": URL_SAFE_NO_PAD.encode(account_id),
+        "identity_ed25519_pub": URL_SAFE_NO_PAD.encode(identity_key.verifying_key().to_bytes()),
+        "identity_x25519_pub": URL_SAFE_NO_PAD.encode([0x55; 32]),
+        "derivation_version": 1,
+        "device": {
+            "device_id": device_id.to_string(),
+            "device_ed25519_pub": URL_SAFE_NO_PAD.encode(device_key.verifying_key().to_bytes()),
+            "device_x25519_pub": URL_SAFE_NO_PAD.encode([0x66; 32]),
+            "device_label": "Rate limit test",
+            "wrap": URL_SAFE_NO_PAD.encode([0x44; 105]),
+        },
+        "recovery_wrap": URL_SAFE_NO_PAD.encode([0x33; 105]),
+    });
+    let reg_req = sign_request(
+        "POST",
+        "/v1/accounts",
+        &serde_json::to_vec(&reg_body).unwrap(),
+        &identity_key,
+        &account_id,
+        None,
+        true,
+    );
+    assert_eq!(
+        router.clone().oneshot(reg_req).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+
+    // Live streams: three may be open, the fourth is refused; responses are
+    // held so their streams stay open.
+    let mut open_streams = Vec::new();
+    for i in 0..4 {
+        let req = sign_request(
+            "GET",
+            "/v1/sync/events",
+            &[],
+            &device_key,
+            &account_id,
+            Some(device_id),
+            false,
+        );
+        let res = router.clone().oneshot(req).await.unwrap();
+        if i < 3 {
+            assert_eq!(res.status(), StatusCode::OK, "stream {i}");
+            open_streams.push(res);
+        } else {
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+    drop(open_streams);
+
+    // The general account bucket allows 120 requests a minute per device.
+    let mut limited = None;
+    for i in 0..130 {
+        let req = sign_request(
+            "GET",
+            "/v1/devices",
+            &[],
+            &device_key,
+            &account_id,
+            Some(device_id),
+            false,
+        );
+        let res = router.clone().oneshot(req).await.unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some((i, res));
+            break;
+        }
+        assert_eq!(res.status(), StatusCode::OK, "request {i}");
+    }
+    let (at, res) = limited.expect("a device in a loop is limited");
+    assert_eq!(at, 120, "exactly the budget gets through");
+    assert!(res.headers().get("retry-after").is_some());
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "rate_limited");
+    assert!(body["error"]["retry_after_s"].as_u64().unwrap() > 0);
+
+    // Another bucket (pulls) is unaffected by the exhausted account bucket.
+    let pull_req = sign_request(
+        "POST",
+        "/v1/sync/pull",
+        &serde_json::to_vec(&serde_json::json!({ "checkpoint": 0, "page_size": 10 })).unwrap(),
+        &device_key,
+        &account_id,
+        Some(device_id),
+        false,
+    );
+    assert_ne!(
+        router.clone().oneshot(pull_req).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
