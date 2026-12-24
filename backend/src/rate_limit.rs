@@ -190,14 +190,26 @@ mod tests {
         assert_eq!(budget_for(&Method::POST, "/v1/sync/pull").bucket, "pull");
         assert_eq!(budget_for(&Method::POST, "/v1/sync/ack").bucket, "pull");
         assert_eq!(budget_for(&Method::GET, "/v1/sync/events").bucket, "events");
-        assert_eq!(budget_for(&Method::GET, "/v1/sync/items/abc").bucket, "items");
-        assert_eq!(budget_for(&Method::GET, "/v1/sync/attachments/r/a").bucket, "attach-get");
-        assert_eq!(budget_for(&Method::PUT, "/v1/sync/attachments/r/a").bucket, "attach-put");
+        assert_eq!(
+            budget_for(&Method::GET, "/v1/sync/items/abc").bucket,
+            "items"
+        );
+        assert_eq!(
+            budget_for(&Method::GET, "/v1/sync/attachments/r/a").bucket,
+            "attach-get"
+        );
+        assert_eq!(
+            budget_for(&Method::PUT, "/v1/sync/attachments/r/a").bucket,
+            "attach-put"
+        );
         assert_eq!(
             budget_for(&Method::POST, "/v1/sync/attachments/r/reconcile").bucket,
             "attach-reconcile"
         );
-        assert_eq!(budget_for(&Method::POST, "/v1/rotation/rewrite").bucket, "rotation");
+        assert_eq!(
+            budget_for(&Method::POST, "/v1/rotation/rewrite").bucket,
+            "rotation"
+        );
         assert_eq!(budget_for(&Method::GET, "/v1/devices").bucket, "account");
     }
 
@@ -210,7 +222,10 @@ mod tests {
             .collect();
         assert!(slots.iter().all(|s| s.is_ok()));
         assert!(counter.acquire(device).is_err(), "one too many");
-        assert!(counter.acquire(uuid::Uuid::new_v4()).is_ok(), "other devices unaffected");
+        assert!(
+            counter.acquire(uuid::Uuid::new_v4()).is_ok(),
+            "other devices unaffected"
+        );
         drop(slots);
         assert_eq!(counter.open_for(device), 0);
         assert!(counter.acquire(device).is_ok());
