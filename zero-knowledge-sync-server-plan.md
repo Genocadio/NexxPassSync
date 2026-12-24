@@ -167,7 +167,8 @@ Authentication failures must not disclose whether an account, device, or item ex
 | `POST /sync/pull` | Active device signature; start or continue an authenticated snapshot session. See §7. |
 | `POST /sync/ack` | Active device signature; acknowledge only a server-issued, fully delivered checkpoint. See §8. |
 | `POST /sync/batch` | Active device signature; process bounded conditional mutations with per-operation idempotency. See §9. |
-| `POST /rotation/start`, `/heartbeat`, `/resume`, `/ack`, `/complete`, `/abort`, `/rewrite` | Active device signature; enforce the state machine in §11. `/rewrite` is restricted to the master-password-change lease owner. |
+| `GET /sync/events` | Active device signature; Server-Sent Events. `event: sync` with data `{"seq":N}` after any commit on the account (including the device's own), `event: revoked` when the device is revoked, and a comment ping every 15 s. Carries no ciphertext or item metadata. A lagging subscriber's stream is closed; at most 3 open streams per device (§13). Clients treat it as a hint only: they debounce, skip `seq` at or below their watermark, resync after every reconnect, and keep a slower poll as a fallback. |
+| `POST /rotation/start`, `/heartbeat`, `/resume`, `/ack`, `/complete`, `/abort`, `/rewrite` | Active device signature; enforce the state machine in §11. `/rewrite` is restricted to the master-password-change lease owner. `/start` accepts an optional `expected_target_key_version` (§11.3). |
 | `POST /accounts/lock` | Active device signature; sets `identity_locked` so every identity-signed request is rejected. Used for recovery-phrase compromise (§11.1, crypto-spec §17.1). Cleared only by migration. |
 | `POST /accounts/migrate` | Active device signature; in-place identity replacement on the same account ID (§11.1, crypto-spec §17.2). Rejected during rotation and during `deletion_pending`. Replaces identity keys, swaps recovery wraps, emits `identity_migrated`, returns the account to `active`. |
 | `DELETE /accounts` | Identity signature, or active-device signature when the account is `identity_locked`; begins the 30-day deletion grace period (§13.2). |
@@ -323,6 +324,37 @@ For compromise mode, revoke suspected devices first. Old-key writes stop when ro
 
 **Best-effort client key cleanup.** After a device has committed rotation completion locally, rewritten or re-synced every live item at the target version, and acknowledged the target key, it should zeroize the old key in memory and delete old-key copies and wraps it controls. An offline device should full-resync at the target version before deleting its old local copy. These actions reduce exposure; they cannot prove erasure from copied files, flash storage, OS snapshots, backups, or a compromised device. Anyone who retained an old key can still decrypt ciphertext encrypted with it. Rotation therefore does not provide a guaranteed time bound on historical exposure. Backup restores must reapply recorded completed rotations and revocations before serving traffic.
 
+### 11.3 Client rotation flow (as implemented)
+
+The server allocates the target version, but each wrap binds that version in
+its AAD, so the starting device must know it before wrapping. `GET
+/accounts/me` returns `next_key_version`, and `POST /rotation/start` takes
+`expected_target_key_version`; a mismatch (another device started first) is
+refused with `conflict` before anything is stored. Servers advertise this with
+the capability `rotation.expected_target.v1`.
+
+Client (`lib/services/sync/sync_rotation.dart`, `SyncEngine.rotateSyncKey`):
+
+1. **Start** — sync, `follow()` (below), require `idle`, read
+   `next_key_version`, generate a fresh 32-byte key, wrap it for recovery and
+   for every non-revoked device, store it locally as the *pending* key
+   (crash-safe: before the server sees it; rolled back if `start` fails), call
+   `start`, then `ack` the target.
+2. **Sweep** — heartbeat every 5 minutes; enqueue a put of every record (live
+   and in Recently Deleted) and folder, which encrypts under the write version
+   (pending if held, else active); push.
+3. **Complete** — retried up to 3 times on `conflict` (an edit raced the
+   sweep); then promote pending to active locally.
+
+`follow()` runs on every device about hourly and whenever an item arrives
+under an unknown version: it unwraps this device's wrap of the target (kept
+as pending and acked) or of a new active version (catch-up after a missed
+rotation), drops the pending key of an aborted rotation, and raises the
+"pair this device again" error when the server holds no wrap for it.
+`master_password_change` mode is not implemented in the client: sync keys
+and identity are random and device-held, and each device's master password
+only protects its local vault, so a password change never touches sync keys.
+
 ### 11.2 Cross-device master-password change (write-frozen mode)
 
 The mobile vault's existing master-password operation re-wraps its local DEK;
@@ -444,6 +476,24 @@ Use `READ COMMITTED` with the account row lock as the serialization point. Set a
 - TLS everywhere. Consider certificate pinning only as a client hardening measure; it is not a substitute for signed requests or correct server auth.
 - Verify signatures and consume nonces before accepting any authenticated action. Check revocation on every request.
 - Rate-limit by IP, account, device, and endpoint. Apply stricter controls to account creation, recovery, device registration, and rotation.
+- Implemented post-authentication budgets (sliding 60 s windows, in memory per server instance; key `dev:{bucket}:{device}` plus `acct:{account}` at 3000/min):
+
+  | Bucket | Routes | Per device per minute |
+  |---|---|---|
+  | `events` | `GET /sync/events` | 20 |
+  | `batch` | `POST /sync/batch` | 240 |
+  | `pull` | `/sync/pull`, `/sync/ack` | 600 |
+  | `items` | `/sync/items/*` | 1200 |
+  | `attach-reconcile` | attachment reconcile | 240 |
+  | `attach-put` / `attach-get` | attachment upload / download | 300 / 1200 |
+  | `rotation` | `/rotation/*` | 1200 |
+  | `account` | everything else | 120 |
+
+  Refusals are `429 rate_limited` with `retry_after_s` in the body and a
+  `Retry-After` header; clients wait that long (clamped 5–600 s) and retry
+  quietly. Live event streams are capped at 3 per device. A multi-instance
+  deployment needs a shared store (Postgres) for these counters.
+- Authenticated responses carry `x-nexxpass-server-time` and the offline lease (`x-nexxpass-lease-expires`, 7 days). Clients record the server's clock offset (ignored under 30 s or over a day), sign with the corrected time, retry once on `timestamp_out_of_range`, and warn after 7 days without contact; the lease never locks or wipes anything.
 - Add per-account caps for devices, records, total ciphertext bytes, concurrent snapshots, active operations, and request rates. Publish limits before client integration.
 - Prevent user enumeration with uniform unauthenticated response shapes and bounded timing where practical.
 - Use encrypted database volumes and encrypted backups as defense in depth; server operators still see metadata and ciphertext.
