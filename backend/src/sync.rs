@@ -7,7 +7,11 @@ use std::{
 
 use axum::{
     extract::State,
-    response::sse::{Event, KeepAlive, Sse},
+    http::header,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
     Extension, Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -813,6 +817,8 @@ struct SyncEventStream {
     target_account_id: Vec<u8>,
     caller_device_id: Uuid,
     terminated: bool,
+    /// Whether the opening comment has gone out (see [handle_sync_events]).
+    greeted: bool,
     _guard: SseDropGuard,
     _slot: crate::rate_limit::StreamSlot,
 }
@@ -823,6 +829,10 @@ impl Stream for SyncEventStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.terminated {
             return Poll::Ready(None);
+        }
+        if !self.greeted {
+            self.greeted = true;
+            return Poll::Ready(Some(Ok(Event::default().comment("ready"))));
         }
         loop {
             match Pin::new(&mut self.inner).poll_next(cx) {
@@ -866,13 +876,15 @@ impl Stream for SyncEventStream {
 /// Emits sequence updates `{"seq": N}` whenever changes are committed to the account,
 /// and emits a final `event: revoked` with `"wipe_required": true` before closing
 /// if the connected device is revoked or sync is disabled.
+///
+/// The stream opens with a comment so the headers and first bytes leave at
+/// once, and says `X-Accel-Buffering: no` so an nginx in front passes it
+/// through instead of holding it in its buffer (where small pings never fill
+/// it and the client times out waiting for headers).
 pub async fn handle_sync_events(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthenticatedPrincipal>,
-) -> Result<
-    Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>> + Send + 'static>,
-    AppError,
-> {
+) -> Result<impl IntoResponse, AppError> {
     if principal.kind != PrincipalKind::Device {
         return Err(AppError::InvalidSignature);
     }
@@ -901,14 +913,20 @@ pub async fn handle_sync_events(
         target_account_id,
         caller_device_id,
         terminated: false,
+        greeted: false,
         _guard: guard,
         _slot: slot,
     };
 
-    Ok(Sse::new(stream).keep_alive(
+    let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(std::time::Duration::from_secs(15))
             .text("ping"),
+    );
+    Ok((
+        // Cache-Control comes from the security-header layer (no-store).
+        [(header::HeaderName::from_static("x-accel-buffering"), "no")],
+        sse,
     ))
 }
 

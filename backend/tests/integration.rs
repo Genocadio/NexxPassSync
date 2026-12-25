@@ -98,6 +98,15 @@ fn sign_request(
     builder.body(Body::from(body_bytes.to_vec())).unwrap()
 }
 
+/// Reads the opening `: ready` comment every event stream starts with (it
+/// gets the headers past buffering proxies) and checks it.
+async fn skip_stream_greeting(body: &mut axum::body::Body) {
+    use http_body_util::BodyExt;
+    let frame = body.frame().await.unwrap().unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert_eq!(text, ": ready\n\n");
+}
+
 #[tokio::test]
 async fn test_full_batch_sync_lifecycle() {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
@@ -1946,6 +1955,8 @@ async fn test_realtime_sync_events_sse() {
             .unwrap(),
         "text/event-stream"
     );
+    // nginx must pass the stream through rather than buffer it.
+    assert_eq!(sse_res.headers().get("x-accel-buffering").unwrap(), "no");
 
     // 2. Push a sync batch with 1 mutation
     let blob_bytes = vec![0x42u8; 600];
@@ -1976,6 +1987,7 @@ async fn test_realtime_sync_events_sse() {
 
     // 3. Read the emitted event from the SSE response stream
     let mut body = sse_res.into_body();
+    skip_stream_greeting(&mut body).await;
     let frame = body.frame().await.unwrap().unwrap();
     let data_bytes = frame.into_data().unwrap();
     let event_str = String::from_utf8(data_bytes.to_vec()).unwrap();
@@ -2457,6 +2469,7 @@ async fn test_revocation_wipe_sse_and_http_and_offline_lease() {
 
     // 6. Device 2's SSE stream immediately receives `event: revoked` with wipe_required: true and then closes
     let mut sse_body = sse_res.into_body();
+    skip_stream_greeting(&mut sse_body).await;
     let frame = sse_body.frame().await.unwrap().unwrap();
     let frame_str = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
     assert!(frame_str.contains("event: revoked"));
@@ -2697,6 +2710,7 @@ async fn test_disable_sync_revokes_other_devices_wipes_vault_and_requires_new_ac
 
     // 7. Online Device 2 immediately gets `event: revoked` with reason="sync_disabled" & wipe_required=true
     let mut sse_body = sse_res.into_body();
+    skip_stream_greeting(&mut sse_body).await;
     let frame = sse_body.frame().await.unwrap().unwrap();
     let frame_str = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
     assert!(frame_str.contains("event: revoked"));
