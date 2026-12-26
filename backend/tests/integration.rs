@@ -437,6 +437,61 @@ async fn test_full_batch_sync_lifecycle() {
     let app_res = router.clone().oneshot(app_req).await.unwrap();
     assert_eq!(app_res.status(), StatusCode::OK);
 
+    // 2b. A request answering an invite QR carries the new device's proof
+    // (opaque to the server), which reaches the inviting device unchanged.
+    let invite_id = Uuid::new_v4();
+    let proof = [0x5au8; 32];
+    let invite_body = |with_invite: bool| {
+        let mut body = serde_json::json!({
+            "target_account_id": URL_SAFE_NO_PAD.encode(account_id),
+            "device_id": Uuid::new_v4().to_string(),
+            "device_ed25519_pub": URL_SAFE_NO_PAD.encode(make_signing_key(0x23).verifying_key().to_bytes()),
+            "device_x25519_pub": URL_SAFE_NO_PAD.encode([0x8a; 32]),
+            "device_label": "Invited Phone",
+            "invite_proof": URL_SAFE_NO_PAD.encode(proof),
+        });
+        if with_invite {
+            body["invite_id"] = serde_json::json!(invite_id.to_string());
+        }
+        Request::builder()
+            .method("POST")
+            .uri("/v1/pairings")
+            .header("x-nexxpass-protocol", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+    // A proof only answers an invite.
+    let res = router.clone().oneshot(invite_body(false)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = router.clone().oneshot(invite_body(true)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+
+    let pending_path = format!("/v1/pairings/pending/{invite_id}");
+    let pending_req = sign_request(
+        "GET",
+        &pending_path,
+        b"",
+        &device_key,
+        &account_id,
+        Some(device_id),
+        false,
+    );
+    let pending_res = router.clone().oneshot(pending_req).await.unwrap();
+    assert_eq!(pending_res.status(), StatusCode::OK);
+    let pending: serde_json::Value = serde_json::from_slice(
+        &to_bytes(pending_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pairings = pending["pairings"].as_array().unwrap();
+    assert_eq!(pairings.len(), 1);
+    assert_eq!(
+        pairings[0]["invite_proof"].as_str().unwrap(),
+        URL_SAFE_NO_PAD.encode(proof)
+    );
+
     // 3. Device 2 performs Full Snapshot Pull (`checkpoint = 0`)
     let pull_req_body = serde_json::json!({
         "checkpoint": 0,
