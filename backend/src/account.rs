@@ -23,6 +23,9 @@ pub struct AccountMeResponse {
     identity_x25519_pub: String,
     derivation_version: i16,
     active_key_version: i64,
+    /// The version the next rotation will get. A starting device binds it
+    /// into every key wrap and sends it back as `expected_target_key_version`.
+    next_key_version: i64,
     keyring_version: i64,
     rotation: RotationInfo,
     device: DeviceInfo,
@@ -117,7 +120,7 @@ pub async fn get_account_me(
     let device_id = principal.device_id.ok_or(AppError::InvalidSignature)?;
     let row = sqlx::query(
         "SELECT a.status, a.identity_ed25519_pub, a.identity_x25519_pub, \
-                a.derivation_version, a.active_key_version, a.keyring_version, \
+                a.derivation_version, a.active_key_version, a.next_key_version, a.keyring_version, \
                 to_char(a.deletion_requested_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS deletion_requested_at, \
                 a.tombstone_floor_seq, a.change_floor_seq, a.seq_counter, d.last_seen_seq, \
                 EXISTS(SELECT 1 FROM items i WHERE i.account_id = a.account_id AND i.deleted = FALSE) AS has_synced_items, \
@@ -143,6 +146,7 @@ pub async fn get_account_me(
     let identity_x25519_pub: Vec<u8> = row.try_get("identity_x25519_pub")?;
     let derivation_version: i16 = row.try_get("derivation_version")?;
     let active_key_version: i64 = row.try_get("active_key_version")?;
+    let next_key_version: i64 = row.try_get("next_key_version")?;
     let keyring_version: i64 = row.try_get("keyring_version")?;
     let deletion_requested_at: Option<String> = row.try_get("deletion_requested_at")?;
     let last_seen_seq: i64 = row.try_get("last_seen_seq")?;
@@ -232,6 +236,7 @@ pub async fn get_account_me(
         identity_x25519_pub: URL_SAFE_NO_PAD.encode(identity_x25519_pub),
         derivation_version,
         active_key_version,
+        next_key_version,
         keyring_version,
         rotation,
         device: DeviceInfo {
@@ -253,7 +258,7 @@ pub async fn get_account_me(
         // Additive negotiation metadata. Legacy clients ignore these fields;
         // new features are only enabled when advertised in `capabilities`.
         protocol_version: 1,
-        capabilities: vec!["sync.checkpoint_digest.v1"],
+        capabilities: vec!["sync.checkpoint_digest.v1", "rotation.expected_target.v1"],
         sync_policy: SyncPolicyInfo {
             server_time_unix,
             offline_lease_seconds: OFFLINE_LEASE_SECONDS,

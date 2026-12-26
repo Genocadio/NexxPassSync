@@ -361,6 +361,13 @@ components:
         active_key_version:
           type: integer
           format: int64
+        next_key_version:
+          type: integer
+          format: int64
+          description: >-
+            The version the next rotation will allocate. A starting device binds
+            it into its key wraps and sends it back as
+            `expected_target_key_version`.
         keyring_version:
           type: integer
           format: int64
@@ -870,11 +877,18 @@ paths:
   /v1/rotation/start:
     post:
       summary: Start Key Rotation / Master Password Change
+      description: >-
+        Body: `mode`, `recovery_wrap`, `device_wraps` (one per active device)
+        and, optionally, `expected_target_key_version`. When given, the start
+        is refused with `409 conflict` unless it equals the version the server
+        would allocate (capability `rotation.expected_target.v1`).
       security:
         - NPSSv1Auth: []
       responses:
         '200':
           description: Rotation started.
+        '409':
+          description: A rotation is running, or `expected_target_key_version` is stale.
 
   /v1/rotation/rewrite:
     post:

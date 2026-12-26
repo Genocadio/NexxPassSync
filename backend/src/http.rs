@@ -93,6 +93,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/rotation/abort", post(crate::rotation::abort_rotation))
         .route("/rotation/rewrite", post(crate::rotation::rewrite_rotation))
+        // Runs after authentication (route layers wrap outward), so the
+        // budget is keyed by the verified device, never by a claimed one.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_device_requests,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             crate::auth::authenticate_device,
@@ -127,6 +133,39 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(set_security_headers))
         .layer(middleware::from_fn_with_state(state.clone(), track_metrics))
         .with_state(state)
+}
+
+/// Per-device and per-account request budgets on the signed API
+/// ([`crate::rate_limit::budget_for`]).
+async fn limit_device_requests(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, AppError> {
+    if let Some(principal) = request
+        .extensions()
+        .get::<crate::auth::AuthenticatedPrincipal>()
+    {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let account = URL_SAFE_NO_PAD.encode(&principal.account_id);
+        let who = principal
+            .device_id
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| format!("identity:{account}"));
+        let budget = crate::rate_limit::budget_for(request.method(), request.uri().path());
+        let minute = std::time::Duration::from_secs(60);
+        state.rate_limiter.check_rate_limit(
+            &format!("dev:{}:{}", budget.bucket, who),
+            budget.per_minute,
+            minute,
+        )?;
+        state.rate_limiter.check_rate_limit(
+            &format!("acct:{account}"),
+            crate::rate_limit::ACCOUNT_PER_MINUTE,
+            minute,
+        )?;
+    }
+    Ok(next.run(request).await)
 }
 
 async fn track_metrics(

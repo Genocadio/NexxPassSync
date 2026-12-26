@@ -24,6 +24,7 @@ The server acts as a hardened, blind cryptographic store: it stores only authent
 * **QR Code Device Pairing**: Enrolling a new device uses optical camera scanning to perform an out-of-band cryptographic key exchange (X25519 + HKDF-SHA256), protected by tamper-proof `device_pub_digest` binding.
 * **Hardened Background Maintenance**: Hourly automated GC sweeps with **PostgreSQL Advisory Locking** (`0x4e65787850617373`), pruning tombstones older than 90 days and revoking inactive devices (>180 days) safely across distributed multi-replica deployments.
 * **Production Defenses**:
+  * Per-device request budgets on the signed API by route group (e.g. 240 batches, 600 pulls, 120 account calls per minute) and a per-account ceiling; `429 rate_limited` with `retry_after_s` and `Retry-After`. At most 3 live event streams per device. Counters are per instance (in memory).
   * Per-account storage quotas (max 10 active devices, 25,000 items, 50 MB ciphertext).
   * High-throughput two-generation in-memory replay filter ($O(1)$ memory rejection).
   * Database statement timeouts (`statement_timeout = '10s'`) and pool lifecycle management.
@@ -136,7 +137,7 @@ The simulator automatically exercises:
 | `/v1/sync/pull` | `POST` | Device | Multi-page pull with continuation tokens and page receipts. |
 | `/v1/sync/ack` | `POST` | Device | Acknowledges receipt and advances `last_seen_seq`. |
 | `/v1/sync/events` | `GET` | Device | Real-time Server-Sent Events stream (`{"seq": N}`). |
-| `/v1/rotation/start` | `POST` | Device | Starts key rotation or Option A password change. |
+| `/v1/rotation/start` | `POST` | Device | Starts key rotation or Option A password change; optional `expected_target_key_version` (from `next_key_version` in `/v1/accounts/me`). |
 | `/v1/rotation/rewrite` | `POST` | Device | Submits re-encrypted ciphertext blobs. |
 | `/v1/rotation/complete` | `POST` | Device | Option A completion: unfreezes writes immediately. |
 | `/v1/rotation/ack` | `POST` | Device | Offline device acknowledges new master key version. |
