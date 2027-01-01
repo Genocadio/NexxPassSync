@@ -29,6 +29,12 @@ pub struct ChallengeRequest {
     pub device_label: String,
     #[serde(default)]
     pub invite_id: Option<String>,
+    /// With `invite_id`: an HMAC (32 bytes, base64url) the new device makes
+    /// over its keys with the secret in the invite QR. The server cannot
+    /// make or check it; it stores it and hands it to the inviting device,
+    /// which refuses keys the server swapped in.
+    #[serde(default)]
+    pub invite_proof: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +44,8 @@ pub struct PendingPairingItem {
     pub device_label: String,
     pub device_ed25519_pub: String,
     pub device_x25519_pub: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite_proof: Option<String>,
     pub expires_at: String,
 }
 
@@ -131,6 +139,15 @@ pub async fn create_pairing_challenge(
         Some(raw) if !raw.is_empty() => Some(parse_canonical_uuid(raw)?),
         _ => None,
     };
+    let invite_proof = match request.invite_proof.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            if invite_id.is_none() {
+                return Err(AppError::InvalidInput);
+            }
+            Some(decode_exact(raw, 32)?)
+        }
+        _ => None,
+    };
     let ed25519_pub = decode_exact(&request.device_ed25519_pub, 32)?;
     let x25519_pub = decode_exact(&request.device_x25519_pub, 32)?;
     validate_ed25519_public_key(&ed25519_pub)?;
@@ -161,8 +178,8 @@ pub async fn create_pairing_challenge(
     sqlx::query(
         "INSERT INTO pairing_challenges \
          (pairing_id, target_account_id, device_id, device_pub_digest, device_label, \
-          invite_id, device_ed25519_pub, device_x25519_pub, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '5 minutes')",
+          invite_id, device_ed25519_pub, device_x25519_pub, invite_proof, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + interval '5 minutes')",
     )
     .bind(pairing_id)
     .bind(&target_account_id)
@@ -172,6 +189,7 @@ pub async fn create_pairing_challenge(
     .bind(invite_id)
     .bind(&ed25519_pub)
     .bind(&x25519_pub)
+    .bind(invite_proof)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -541,6 +559,7 @@ pub async fn list_pending_pairings_for_invite(
 
     let rows = sqlx::query(
         "SELECT pairing_id, device_id, device_label, device_ed25519_pub, device_x25519_pub, \
+                invite_proof, \
                 to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at \
          FROM pairing_challenges \
          WHERE target_account_id = $1 \
@@ -564,6 +583,7 @@ pub async fn list_pending_pairings_for_invite(
         let device_label: String = row.try_get("device_label")?;
         let ed_pub: Vec<u8> = row.try_get("device_ed25519_pub")?;
         let x_pub: Vec<u8> = row.try_get("device_x25519_pub")?;
+        let invite_proof: Option<Vec<u8>> = row.try_get("invite_proof")?;
         let expires_at: String = row.try_get("expires_at")?;
         pairings.push(PendingPairingItem {
             pairing_id: pairing_id.to_string(),
@@ -571,6 +591,7 @@ pub async fn list_pending_pairings_for_invite(
             device_label,
             device_ed25519_pub: URL_SAFE_NO_PAD.encode(&ed_pub),
             device_x25519_pub: URL_SAFE_NO_PAD.encode(&x_pub),
+            invite_proof: invite_proof.map(|p| URL_SAFE_NO_PAD.encode(p)),
             expires_at,
         });
     }

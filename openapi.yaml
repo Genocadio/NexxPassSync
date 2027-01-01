@@ -681,9 +681,69 @@ paths:
     post:
       summary: Create Device Pairing Challenge
       description: Initiates a 5-minute QR pairing challenge for a new device.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - target_account_id
+                - device_id
+                - device_ed25519_pub
+                - device_x25519_pub
+                - device_label
+              properties:
+                target_account_id:
+                  type: string
+                  description: 32-byte account ID (base64url)
+                device_id:
+                  type: string
+                  format: uuid
+                device_ed25519_pub:
+                  type: string
+                  description: 32-byte Ed25519 public key (base64url)
+                device_x25519_pub:
+                  type: string
+                  description: 32-byte X25519 public key (base64url)
+                device_label:
+                  type: string
+                  maxLength: 100
+                invite_id:
+                  type: string
+                  format: uuid
+                  description: The invite QR this request answers.
+                invite_proof:
+                  type: string
+                  description: >-
+                    Only with invite_id. 32-byte HMAC-SHA256 (base64url) the
+                    new device makes over its keys with the secret in the
+                    invite QR. Opaque to the server; returned to the inviting
+                    device, which refuses keys without a valid proof.
       responses:
         '202':
           description: Pairing challenge created.
+
+  /v1/pairings/pending/{invite_id}:
+    get:
+      summary: List Pairing Requests For An Invite
+      description: >-
+        Pending, unexpired requests that answered this account's invite QR,
+        newest first (at most 5), each with the proposed device keys and its
+        invite_proof when one was sent.
+      security:
+        - NPSSv1Auth: []
+      parameters:
+        - name: invite_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Pending requests.
 
   /v1/pairings/{pairing_id}/approve:
     post:
